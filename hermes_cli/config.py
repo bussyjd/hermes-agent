@@ -2001,6 +2001,59 @@ DEFAULT_CONFIG = {
         "max_parallel_jobs": None,
     },
 
+    # pay_mcp — settle x402 payments for priced MCP tools/servers after an
+    # in-chat confirmation. Provided by the bundled `pay_mcp` plugin; inert
+    # until a signer is configured. The plugin reads this section via cfg_get.
+    "pay_mcp": {
+        # Opt in without an explicit signer URL: uses the obol in-pod
+        # remote-signer default (http://remote-signer:9000). Leave false and set
+        # `signer_url` (or the HERMES_X402_SIGNER_URL / REMOTE_SIGNER_URL env)
+        # to point elsewhere. When neither is set, the plugin stays inactive.
+        "enabled": False,
+        # URL of the x402 remote-signer that holds the agent wallet. Env
+        # overrides: HERMES_X402_SIGNER_URL, then REMOTE_SIGNER_URL.
+        "signer_url": None,
+        # Voucher validity window (seconds) for the signed EIP-3009 authorization.
+        "auth_ttl": 600,
+        # HTTP header name(s) for the X-PAYMENT voucher on the HTTP-402 transport
+        # path. Default suits obol / x402-rs (which read a v2 body under
+        # X-PAYMENT); set ["PAYMENT-SIGNATURE"] for a strict standards-v2 server.
+        # (The in-band MCP path delivers via _meta and ignores this.)
+        "payment_headers": ["X-PAYMENT"],
+        # Unattended (no-confirm) settlement for autonomous agent turns. The
+        # in-chat confirm can't run when no human is watching a turn, so these
+        # let the agent consume signed authorizations within a PRE-AUTHORIZED,
+        # fully-bounded policy. DISABLED by default (every payment confirms).
+        #
+        # Unattended mode engages only when ALL of the following are set
+        # (fail-closed; a partial policy is ignored and confirmation is required):
+        #   auto_approve_max_atomic     > 0   per-call cap, atomic units of the
+        #                                     pinned asset (1000 = $0.001 of
+        #                                     6-decimal USDC)
+        #   auto_approve_session_atomic > 0   cumulative cap for the process
+        #                                     lifetime (a finite ceiling is
+        #                                     REQUIRED — there is no "unlimited")
+        #   auto_approve_assets        non-empty  allowlist of payable tokens, as
+        #                                     "<chainId>:<contract>" or a bare
+        #                                     "<contract>" (e.g.
+        #                                     "84532:0x036CbD…CF7e"). Pins the
+        #                                     token so a hostile seller can't
+        #                                     inflate value via an unexpected
+        #                                     asset where the atomic cap is large.
+        #   auto_approve_recipients    non-empty  allowlist of payTo addresses;
+        #                                     the agent will not auto-pay anyone
+        #                                     else.
+        # A charge auto-settles only when within both caps AND its asset and
+        # recipient are allowlisted; anything else is declined (never silently
+        # paid, never left blocking). Env overrides: HERMES_X402_AUTO_MAX_ATOMIC,
+        # HERMES_X402_AUTO_SESSION_ATOMIC, HERMES_X402_AUTO_ASSETS (CSV),
+        # HERMES_X402_AUTO_RECIPIENTS (CSV).
+        "auto_approve_max_atomic": 0,
+        "auto_approve_session_atomic": 0,
+        "auto_approve_assets": [],
+        "auto_approve_recipients": [],
+    },
+
     # Kanban multi-agent coordination — controls the dispatcher loop that
     # spawns workers for ready tasks. The dispatcher ticks every N seconds
     # (default 60), reclaims stale claims, promotes dependency-satisfied
