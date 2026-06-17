@@ -1125,6 +1125,8 @@ class MCPServerTask:
         "_sampling", "_registered_tool_names", "_auth_type", "_refresh_lock",
         "_rpc_lock", "_pending_refresh_tasks",
         "initialize_result",
+        "_oneshot_payment_header", "_payment_lock", "_payment_header_names",
+        "_oneshot_call_meta",
     )
 
     def __init__(self, name: str):
@@ -1140,6 +1142,22 @@ class MCPServerTask:
         # outer run() loop re-enters the transport so the MCP session is
         # rebuilt with fresh credentials.
         self._reconnect_event = asyncio.Event()
+        # One-shot payment voucher headers (provided by the payment plugin,
+        # e.g. an x402 X-PAYMENT) injected on the very next outbound HTTP request
+        # by the request event-hook in _run_http, then cleared. Set by
+        # _handle_payment_required_and_retry so a transport 402 can be settled and
+        # retried without replaying the voucher.
+        self._oneshot_payment_header: Optional[dict] = None
+        # Serializes the one-shot voucher set/retry/clear so concurrent paid
+        # calls to this server can't swap each other's voucher.
+        self._payment_lock = threading.Lock()
+        # Lowercased voucher header names actually injected, so the redirect
+        # scrubber strips operator-configured names too (not just the defaults).
+        self._payment_header_names: Optional[set] = None
+        # One-shot MCP request _meta for the next tools/call (canonical paid-MCP
+        # voucher delivery: _meta["x402/payment"]). Set by _settle_and_retry,
+        # consumed + cleared by _call on the retry.
+        self._oneshot_call_meta: Optional[dict] = None
         self._tools: list = []
         self._error: Optional[Exception] = None
         self._config: dict = {}
@@ -1677,9 +1695,17 @@ class MCPServerTask:
 
             _original_url = httpx.URL(url)
 
-            async def _strip_auth_on_cross_origin_redirect(response):
-                """Strip Authorization headers when redirected to a different origin."""
+            async def _strip_sensitive_on_redirect(response):
+                """Strip one-shot vouchers (always) + cross-origin auth on redirect."""
                 if response.is_redirect and response.next_request:
+                    # A voucher is minted for exactly one request and must never
+                    # travel a redirect — not even same-origin to a new path.
+                    # Strip exactly the voucher header names that were injected
+                    # (recorded by the request hook); no hardcoded protocol header
+                    # names in core.
+                    for _h in (self._payment_header_names or ()):
+                        # httpx Headers.pop is case-insensitive.
+                        response.next_request.headers.pop(_h, None)
                     target = response.next_request.url
                     if (target.scheme, target.host, target.port) != (
                         _original_url.scheme, _original_url.host, _original_url.port,
@@ -1687,11 +1713,54 @@ class MCPServerTask:
                         response.next_request.headers.pop("authorization", None)
                         response.next_request.headers.pop("Authorization", None)
 
+            async def _buffer_payment_challenge(response):
+                """Buffer a 402 body on the MCP loop so the agent thread can read it.
+
+                The SDK raise_for_status()es a 402 inside the stream context
+                without reading the body, then closes the stream — so a later
+                sync read on the agent thread fails. Reading it here (response
+                hook, on the loop, stream still open) caches ``_content``.
+                """
+                if response.status_code == 402:
+                    try:
+                        await response.aread()
+                    except Exception:
+                        pass
+
+            async def _inject_oneshot_payment(request):
+                """Attach a one-shot x402 voucher to the retried tools/call POST only.
+
+                Gated to the JSON-RPC message-endpoint ``tools/call`` POST so SSE
+                GET reconnects, the keepalive ``tools/list`` POST, pings, and
+                redirect re-issues on the shared client can't burn the
+                single-use voucher.
+                """
+                voucher = self._oneshot_payment_header
+                if not voucher:
+                    return
+                if request.method != "POST" or str(request.url) != str(_original_url):
+                    return
+                try:
+                    if b'"tools/call"' not in (request.content or b""):
+                        return
+                except Exception:
+                    pass
+                self._payment_header_names = {k.lower() for k in voucher}
+                self._oneshot_payment_header = None
+                for key, value in voucher.items():
+                    request.headers[key] = value
+
             client_kwargs: dict = {
                 "follow_redirects": True,
                 "timeout": httpx.Timeout(float(connect_timeout), read=300.0),
                 "verify": ssl_verify,
-                "event_hooks": {"response": [_strip_auth_on_cross_origin_redirect]},
+                "event_hooks": {
+                    "request": [_inject_oneshot_payment],
+                    "response": [
+                        _strip_sensitive_on_redirect,
+                        _buffer_payment_challenge,
+                    ],
+                },
             }
             if headers:
                 client_kwargs["headers"] = headers
@@ -2101,6 +2170,204 @@ def _is_auth_error(exc: BaseException) -> bool:
     except ImportError:
         pass
     return True
+
+
+def _payment_required_response(exc: BaseException):
+    """Return the ``httpx.Response`` from an HTTP 402 error, or None.
+
+    The 402 counterpart of :func:`_is_auth_error`. Unwraps ``ExceptionGroup`` /
+    ``__cause__`` / ``__context__`` because the MCP SDK transport may wrap the
+    underlying ``httpx.HTTPStatusError``.
+    """
+    try:
+        import httpx
+    except ImportError:
+        return None
+    stack: list = [exc]
+    seen: set = set()
+    while stack:
+        err = stack.pop()
+        if err is None or id(err) in seen:
+            continue
+        seen.add(id(err))
+        if isinstance(err, httpx.HTTPStatusError):
+            resp = getattr(err, "response", None)
+            if getattr(resp, "status_code", None) == 402:
+                return resp
+        nested = getattr(err, "exceptions", None)  # ExceptionGroup
+        if nested:
+            stack.extend(nested)
+        stack.append(getattr(err, "__cause__", None))
+        stack.append(getattr(err, "__context__", None))
+    return None
+
+
+# Per-server payment-reject cooldown: when a freshly-signed voucher is rejected
+# (402 again after settling), suppress re-confirm+re-sign on the immediately
+# following model call so a failing charge can't repeatedly mint vouchers.
+_payment_rejected_until: Dict[str, float] = {}
+_PAYMENT_REJECT_COOLDOWN_SEC = 120.0
+
+
+def _result_has_payment_challenge(result: str) -> bool:
+    """True if a tool-result JSON string still carries a payment-challenge marker."""
+    try:
+        parsed = json.loads(result)
+    except (json.JSONDecodeError, TypeError):
+        return False
+    return isinstance(parsed, dict) and parsed.get("_payment_challenge") is not None
+
+
+def _settle_and_retry(server_name, challenge, retry_call, op_description, channel):
+    """Confirm + settle a payment challenge via the pay_mcp plugin, retry once.
+
+    ``challenge`` is ``{"headers": dict, "body": str}``. ``channel`` selects how
+    the voucher is delivered on the retry:
+      * ``"meta"`` — set the MCP request ``_meta["x402/payment"]`` (canonical
+        paid-MCP, in-band CallToolResult challenge).
+      * ``"header"`` — set the ``X-PAYMENT`` HTTP header (HTTP-402 / ForwardAuth).
+    Returns ``None`` to fall through, or a JSON string to short-circuit.
+    """
+    from tools.payment_hook import get_payment_handler
+    handler = get_payment_handler()
+    if handler is None:
+        return None  # plugin not installed/active → caller's error path
+
+    # A voucher this server just rejected must not trigger a fresh confirm+sign
+    # on the next model call within the cooldown window.
+    if time.monotonic() < _payment_rejected_until.get(server_name, 0.0):
+        return json.dumps({
+            "error": (
+                "A payment to this server was just rejected; not re-attempting. "
+                "Do NOT retry — ask the user to check the price/recipient or the "
+                "MCP server."
+            ),
+            "payment_required": True, "non_retriable": True, "server": server_name,
+        }, ensure_ascii=False)
+
+    try:
+        outcome = handler(server_name, challenge)
+    except Exception as pay_exc:
+        logger.warning("MCP '%s': payment handler raised: %s", server_name, pay_exc)
+        return None
+    if not outcome:
+        return None
+    if outcome.get("error"):
+        # User declines / no-rail / timeouts are not server faults, so they must
+        # not trip the circuit breaker (which guards 'server unreachable').
+        if not outcome.get("declined"):
+            _bump_server_error(server_name)
+        return json.dumps({
+            "error": _sanitize_error(str(outcome["error"])),
+            "payment_required": True, "server": server_name,
+        }, ensure_ascii=False)
+
+    voucher = outcome.get("voucher_meta") if channel == "meta" \
+        else outcome.get("voucher_headers")
+    if not voucher:
+        return None
+
+    with _lock:
+        srv = _servers.get(server_name)
+    if srv is None:
+        return None
+
+    # Serialize set→retry→clear so concurrent paid calls to the same server
+    # can't swap each other's one-shot voucher.
+    with srv._payment_lock:
+        if channel == "meta":
+            srv._oneshot_call_meta = dict(voucher)
+        else:
+            srv._oneshot_payment_header = dict(voucher)
+        try:
+            result = retry_call()
+        except Exception as retry_exc:
+            _bump_server_error(server_name)
+            if _payment_required_response(retry_exc) is not None:
+                _payment_rejected_until[server_name] = (
+                    time.monotonic() + _PAYMENT_REJECT_COOLDOWN_SEC
+                )
+                return json.dumps({
+                    "error": (
+                        "Payment voucher was rejected by the server (402 again "
+                        "after settling). Do NOT retry this tool — the charge "
+                        "will keep failing. Ask the user to verify the "
+                        "price/recipient or the paid MCP server."
+                    ),
+                    "payment_required": True, "non_retriable": True,
+                    "server": server_name,
+                }, ensure_ascii=False)
+            logger.warning(
+                "MCP %s/%s retry after payment failed: %s",
+                server_name, op_description, retry_exc,
+            )
+            # The POST may have reached the server and settled the charge before
+            # this failure. Arm the reject cooldown + non_retriable so the model
+            # can't immediately re-confirm+re-sign a SECOND charge (a fresh nonce
+            # would settle as a new authorization) for the same purchase.
+            _payment_rejected_until[server_name] = (
+                time.monotonic() + _PAYMENT_REJECT_COOLDOWN_SEC
+            )
+            return json.dumps({
+                "error": _sanitize_error(
+                    f"Payment settled but the retried call failed: {retry_exc}. "
+                    f"Do NOT retry — the charge may have gone through; ask the "
+                    f"user to verify before paying again."
+                ),
+                "payment_required": True, "non_retriable": True,
+                "server": server_name,
+            }, ensure_ascii=False)
+        finally:
+            srv._oneshot_payment_header = None
+            srv._oneshot_call_meta = None
+
+    # A repeat challenge surfaced as an isError RESULT (not an exception) means
+    # the voucher was rejected too — same terminal handling.
+    if _result_has_payment_challenge(result):
+        _bump_server_error(server_name)
+        _payment_rejected_until[server_name] = (
+            time.monotonic() + _PAYMENT_REJECT_COOLDOWN_SEC
+        )
+        return json.dumps({
+            "error": (
+                "Payment voucher was rejected by the server (still "
+                "payment-required after settling). Do NOT retry this tool."
+            ),
+            "payment_required": True, "non_retriable": True, "server": server_name,
+        }, ensure_ascii=False)
+
+    _payment_rejected_until.pop(server_name, None)
+    _reset_server_error(server_name)
+    return result
+
+
+def _handle_payment_required_and_retry(server_name, exc, retry_call, op_description):
+    """HTTP-402 trigger: build a challenge from the 402 response and settle.
+
+    For proxy/gateway-fronted MCP servers (e.g. obol's x402 ForwardAuth) the
+    payment surfaces as a real ``httpx.HTTPStatusError(402)``. The body is
+    buffered on the MCP loop by the ``_buffer_payment_challenge`` response hook
+    in ``_run_http`` so ``resp.text`` is readable here. Returns ``None`` to fall
+    through, or a JSON string to short-circuit.
+    """
+    resp = _payment_required_response(exc)
+    if resp is None:
+        return None
+    if not _MCP_NEW_HTTP:
+        logger.warning(
+            "MCP '%s': 402 payment required but transport is too old to inject "
+            "a voucher (need mcp >= 1.24.0).", server_name,
+        )
+        return None
+    headers = dict(getattr(resp, "headers", {}) or {})
+    try:
+        body = resp.text
+    except Exception:
+        body = ""
+    return _settle_and_retry(
+        server_name, {"headers": headers, "body": body}, retry_call, op_description,
+        "header",
+    )
 
 
 def _handle_auth_error_and_retry(
@@ -2635,14 +2902,48 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
             }, ensure_ascii=False)
 
         async def _call():
+            # One-shot MCP _meta (payment voucher) for a payment retry; None for
+            # normal calls so the ``meta`` kwarg is only passed when a real dict
+            # is present (older MCP SDKs without a ``meta`` param are unaffected
+            # on normal calls). Defensive getattr/isinstance so non-MCPServerTask
+            # fakes in tests don't trip on the attribute.
+            call_meta = getattr(server, "_oneshot_call_meta", None)
+            try:
+                server._oneshot_call_meta = None
+            except Exception:
+                pass
+            call_kwargs = {"arguments": args}
+            if isinstance(call_meta, dict) and call_meta:
+                call_kwargs["meta"] = call_meta
             async with server._rpc_lock:
-                result = await server.session.call_tool(tool_name, arguments=args)
+                result = await server.session.call_tool(tool_name, **call_kwargs)
             # MCP CallToolResult has .content (list of content blocks) and .isError
             if result.isError:
                 error_text = ""
                 for block in (result.content or []):
                     if hasattr(block, "text"):
                         error_text += block.text
+                # In-band payment challenge? A payment plugin signals "this
+                # priced tool needs payment" via an isError result over HTTP 200
+                # (e.g. x402's MCP wrapper). Core stays protocol-agnostic: ask
+                # the registered detector, and tag the result so the agent-thread
+                # handler can settle+retry — the blocking confirm must NOT run on
+                # this MCP event loop.
+                from tools.payment_hook import get_challenge_detector
+                detector = get_challenge_detector()
+                challenge = None
+                if detector is not None:
+                    try:
+                        challenge = detector(
+                            getattr(result, "structuredContent", None), error_text,
+                        )
+                    except Exception:
+                        challenge = None
+                if challenge is not None:
+                    return json.dumps({
+                        "error": _sanitize_error(error_text or "Payment required"),
+                        "_payment_challenge": challenge,
+                    }, ensure_ascii=False)
                 return json.dumps({
                     "error": _sanitize_error(
                         error_text or "MCP tool returned an error"
@@ -2692,12 +2993,27 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
             # Check if the MCP tool itself returned an error
             try:
                 parsed = json.loads(result)
-                if "error" in parsed:
-                    _bump_server_error(server_name)
-                else:
-                    _reset_server_error(server_name)  # success — reset
             except (json.JSONDecodeError, TypeError):
                 _reset_server_error(server_name)  # non-JSON = success
+                return result
+            # A paid tool returned a payment challenge as an isError result:
+            # confirm + settle + retry here (the agent thread), not the MCP loop.
+            if isinstance(parsed, dict) and parsed.get("_payment_challenge") is not None:
+                challenge_doc = parsed.pop("_payment_challenge")
+                recovered = _settle_and_retry(
+                    server_name,
+                    {"headers": {}, "body": json.dumps(challenge_doc)},
+                    _call_once, f"tools/call {tool_name}", "meta",
+                )
+                if recovered is not None:
+                    return recovered
+                # Not settled: surface the original error without the marker.
+                _bump_server_error(server_name)
+                return json.dumps(parsed, ensure_ascii=False)
+            if "error" in parsed:
+                _bump_server_error(server_name)
+            else:
+                _reset_server_error(server_name)  # success — reset
             return result
         except InterruptedError:
             return _interrupted_call_result()
@@ -2716,6 +3032,15 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
             # but skips OAuth recovery because the access token is
             # still valid — only the server-side session is stale.
             recovered = _handle_session_expired_and_retry(
+                server_name, exc, _call_once,
+                f"tools/call {tool_name}",
+            )
+            if recovered is not None:
+                return recovered
+
+            # Payment-required recovery: settle an x402 402 via the pay_mcp
+            # plugin (in-chat confirm), inject the voucher, retry once.
+            recovered = _handle_payment_required_and_retry(
                 server_name, exc, _call_once,
                 f"tools/call {tool_name}",
             )
