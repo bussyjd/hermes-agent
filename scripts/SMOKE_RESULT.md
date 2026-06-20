@@ -111,3 +111,38 @@ What this does NOT cover: a full hermes agent runtime turn (an LLM deciding to c
 the tool). The payment-critical path — the real plugin entry point, autonomous
 decision, live signing, on-chain settle — is exercised end-to-end; only the
 agent-runtime wrapper that emits the tool call is simulated.
+
+---
+
+# pay_mcp SELF-WIRE (stock-image inject-by-default) smoke — GREEN (2026-06-20)
+
+Proves the plugin works on a STOCK upstream hermes image with no core seam — the
+mechanism obol uses to inject it by default (seed into the user-plugins dir, like
+a skill). `plugins/pay_mcp/recovery.py::install()` wraps the MCP SDK's
+`ClientSession.call_tool`; an ORDINARY `session.call_tool(tool, args)` then
+transparently detects the 402, settles, retries with the `_meta` voucher, and
+returns the paid result. Harness `scripts/smoke_pay_mcp_selfwire.py` does exactly
+one plain `call_tool` — no manual payment handling — with a guard that fails if
+`confirm_price` runs.
+
+| | |
+|---|---|
+| Call | a plain `session.call_tool("echo", …)` after `recovery.install()` |
+| Result | auto-settled → on-chain tx `0xc5a8835f…eb4d` (status 1), Bob→Alice 1000 atomic; paid echo result returned |
+| confirm_price | never invoked |
+| Balance delta | Bob 4,925,999 → 4,924,999 (−1000); Alice 1,182,600 → 1,183,600 (+1000) |
+
+How it self-wires: `register()` prefers the core seam (`tools/payment_hook.py` +
+the `mcp_tool.py` interceptor) when present; on a stock image those are absent, so
+it installs the `ClientSession.call_tool` wrap instead. The wrap runs on the MCP
+event loop (session in hand), settles off-loop in an executor, and retries with
+`meta=<voucher>`. `_sanitize_error`'s credential regex doesn't touch `0x`
+addresses/amounts, but the wrap reads the *raw* CallToolResult anyway, so the
+challenge values are exact. Only unpaid `isError` results carrying an x402
+challenge are recovered; everything else passes straight through.
+
+```bash
+SELLER_URL=http://localhost:4022/mcp SIGNER_URL=http://localhost:9000 \
+  TOOL_NAME=echo TOOL_ARGS='{"q":"turn"}' AUTO_MAX_ATOMIC=2000 \
+  AUTO_RECIPIENTS=0x<payee> python3 smoke_pay_mcp_selfwire.py   # exit 0 = plain call auto-paid
+```

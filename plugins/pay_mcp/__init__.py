@@ -1,9 +1,19 @@
 """pay_mcp — settle paid MCP tools (HTTP 402) via pluggable x402 rails.
 
-When a paid MCP server returns HTTP 402, the core interceptor in
-``tools/mcp_tool.py`` calls this plugin's handler, which shows an in-chat price
-confirmation, settles through a configured rail (the obol-agent wallet today),
-and hands back an x402 voucher for the core to inject and retry.
+When a paid MCP server returns a 402, the plugin settles through a configured
+rail (the obol-agent wallet today) and retries with the x402 voucher. It wires
+into the MCP call path one of two ways, picked automatically at register():
+
+  * **core seam** — when ``tools/payment_hook.py`` + the ``tools/mcp_tool.py``
+    interceptor are present (a hermes build that carries the upstream-mergeable
+    seam), the core calls this plugin's handler. Preferred.
+  * **self-wired** — otherwise (a stock upstream image with the plugin merely
+    dropped into the user-plugins dir), the plugin wraps the MCP SDK's
+    ``ClientSession.call_tool`` itself (see ``recovery.install``). This is what
+    lets obol inject the plugin by default without rebuilding the image.
+
+Settlement requires an in-chat confirmation by default; an opt-in unattended
+policy (caps + asset/recipient allowlists) lets autonomous turns settle.
 """
 
 from __future__ import annotations
@@ -35,8 +45,14 @@ def register(ctx) -> None:
         auto_assets=config.get("auto_approve_assets", []),
         auto_recipients=config.get("auto_approve_recipients", []),
     )
-    from tools.payment_hook import register_payment_recovery
-    register_payment_recovery(payment.handle_payment, detector=x402.detect_challenge)
+    # Prefer the core seam; fall back to self-wiring on a stock image.
+    try:
+        from tools.payment_hook import register_payment_recovery
+        register_payment_recovery(payment.handle_payment, detector=x402.detect_challenge)
+        wiring = "core-seam"
+    except ImportError:
+        from plugins.pay_mcp import recovery
+        wiring = "self-wired" if recovery.install() else "INERT (self-wire failed)"
     unattended = (
         f"<= {payment._AUTO_MAX_ATOMIC} atomic/call, session <= "
         f"{payment._AUTO_SESSION_ATOMIC}, {len(payment._AUTO_ASSETS)} asset(s)/"
@@ -46,6 +62,6 @@ def register(ctx) -> None:
               + (" (incomplete unattended policy ignored)"
                  if config.get("auto_approve_max_atomic", 0) else ""))
     )
-    logger.info("pay_mcp: active with rails: %s (headers: %s; unattended: %s)",
-                ", ".join(r.name for r in built),
+    logger.info("pay_mcp: active [%s] with rails: %s (headers: %s; unattended: %s)",
+                wiring, ", ".join(r.name for r in built),
                 ", ".join(config["payment_headers"]), unattended)
