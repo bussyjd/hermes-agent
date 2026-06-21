@@ -146,3 +146,43 @@ SELLER_URL=http://localhost:4022/mcp SIGNER_URL=http://localhost:9000 \
   TOOL_NAME=echo TOOL_ARGS='{"q":"turn"}' AUTO_MAX_ATOMIC=2000 \
   AUTO_RECIPIENTS=0x<payee> python3 smoke_pay_mcp_selfwire.py   # exit 0 = plain call auto-paid
 ```
+
+---
+
+# pay_mcp INJECT-BY-DEFAULT (obol seeds it) integration — GREEN (2026-06-21)
+
+Proves the obol-stack "ship + seed pay_mcp by default" path end-to-end against
+the REAL hermes `PluginManager` — no cluster, no mocks of the loader.
+`scripts/validate_pay_mcp_injection.py` builds an agent home seeded exactly the
+way obol-stack seeds it (`CopyPlugins` → `$HERMES_HOME/plugins/pay_mcp` +
+`plugins.enabled: [pay_mcp]` in config.yaml), simulates a STOCK upstream image
+(empty bundled-plugins dir + the core seam blocked), runs the real
+`discover_and_load`, and asserts the outcome.
+
+| Check | Result |
+|---|---|
+| pay_mcp discovered from the user-plugins dir | yes — `source=user kind=backend` |
+| enabled via `plugins.enabled` (the opt-in gate) | `enabled=True error=None` |
+| rails built from `REMOTE_SIGNER_URL` | `rails=['obol']` (active, not inert) |
+| self-wired on the stock image (no core seam) | `ClientSession.call_tool` wrapped |
+
+This closes the last link: seeding files alone is not enough (a user-installed
+plugin is opt-in via `plugins.enabled`), so obol's generated config enables it,
+and the plugin's relative imports let it load under the `hermes_plugins.pay_mcp`
+package name a user-dir plugin receives. The actual on-chain settlement is
+already covered by the three smokes above.
+
+```bash
+.venv/bin/python scripts/validate_pay_mcp_injection.py   # exit 0 = inject-by-default works
+```
+
+## obol-stack side (Go) — GREEN
+
+`feat/pay-mcp-embed-default` (folds in the v2026.6.19 image bump):
+
+| Package | Tests |
+|---|---|
+| `internal/embed` | `CopyPlugins` seeds pay_mcp, skips `__pycache__`, **relative-imports-only**, manifest name, preserves user plugins; `GetEmbeddedPluginNames` |
+| `internal/hermes` (master) | `syncObolPlugins` seeds `$HERMES_HOME/plugins`; `generateConfig` writes `plugins.enabled:[pay_mcp]` |
+| `internal/serviceoffercontroller` (sell) | `renderHermesConfig` enables pay_mcp |
+| `internal/agentcrd` (sell) | `SeedHostPlugins` seeds + preserves user plugins; `SeedHostFiles` drops pay_mcp |

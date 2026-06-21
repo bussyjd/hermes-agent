@@ -86,20 +86,30 @@ call passes straight through untouched.
 
 ---
 
-## 4. Deployment into obol — inject by default
+## 4. Deployment into obol — inject by default (DONE)
+
+obol-stack now **embeds** the plugin (vendored under `internal/embed/plugins/
+pay_mcp/`) and seeds it onto every agent's PVC via `CopyPlugins`, exactly the
+way `CopySkills` seeds skills. Both agent code paths are wired:
 
 ```
- obol stack up / obol agent sync
+ obol stack up / agent reconcile
     │
     │  agent image (pinned, UPSTREAM):  nousresearch/hermes-agent:v2026.6.19
     │  env already on the agent:        REMOTE_SIGNER_URL=http://remote-signer:9000
     │
-    ├─ CopySkills   ──► seed skills  → /data/.hermes/obol-skills        ✓ exists today
-    └─ CopyPlugins  ──► seed plugin  → ~/.hermes/plugins/pay_mcp/       ◀── TODO (obol side)
+    │  MASTER agent (internal/hermes)            SELL sub-agent (serviceoffercontroller
+    │   syncObolPlugins → CopyPlugins             + agentcrd) SeedHostPlugins → CopyPlugins
+    │   generateConfig: plugins.enabled            renderHermesConfig: plugins.enabled
+    │        │                                          │  (signer only if wallet-bearing)
+    ├─ CopySkills   ──► /data/.hermes/obol-skills                      ✓ exists already
+    └─ CopyPlugins  ──► /data/.hermes/plugins/pay_mcp/                 ◀── NEW (this change)
                                           │
-                          agent boots → plugin manager auto-loads (kind: backend)
+                          agent boots → PluginManager scans ~/.hermes/plugins
+                                          │ pay_mcp is source=user → gated by plugins.enabled
+                                          │ config seeds plugins.enabled:[pay_mcp] → LOADS
                                           │ register() sees REMOTE_SIGNER_URL → builds rails
-                                          │ stock image (no seam) → recovery.install()
+                                          │ stock image (no core seam) → recovery.install()
                                           ▼
                           every MCP tool call now auto-pays
                             • confirm mode  = default (in-chat approval)
@@ -107,20 +117,33 @@ call passes straight through untouched.
                           the user's profile is untouched
 ```
 
+Key subtlety closed by this change: a **user-seeded** plugin is opt-in via
+`plugins.enabled` (a stock-image safety gate — `kind: backend` only auto-loads
+when *bundled in the image*). So seeding the files is not enough; obol's
+generated config also writes `plugins.enabled: [pay_mcp]`. And the plugin's
+intra-package imports had to become **relative** (`from . import x402`) so it
+loads under the synthetic `hermes_plugins.pay_mcp` package name a user-dir
+plugin gets — an absolute `from plugins.pay_mcp import …` would ImportError on a
+stock image that has no bundled `plugins.pay_mcp`.
+
 ---
 
 ## 5. Where each piece lives / status
 
 | Piece | Where | Status |
 |---|---|---|
-| Plugin code (x402/rails/payment/recovery/__init__) | `plugins/pay_mcp/` | done · 60 tests |
+| Plugin code (x402/rails/payment/recovery/__init__) | `plugins/pay_mcp/` | done · relative-import safe |
 | Core seam (optional, upstream-mergeable) | `tools/payment_hook.py`, `tools/mcp_tool.py` | done |
 | Config surface | `hermes_cli/config.py` (`pay_mcp.*`) | done (inert by default) |
+| User-dir load regression test | `tests/plugins/test_pay_mcp_userdir_load.py` | done · 2 tests |
+| Inject-by-default integration proof | `scripts/validate_pay_mcp_injection.py` | green (real PluginManager) |
 | Smokes (crypto / autonomous / self-wire) | `scripts/smoke_pay_mcp_*.py` | 3 green, on-chain verified |
 | Hermes branch | `bussyjd/hermes-agent : feat/pay-mcp-plugin` | pushed |
-| Image bump v2026.6.5→v2026.6.19 | `bussyjd obol : chore/bump-hermes-v2026.6.19` | committed |
-| **obol `CopyPlugins` seeder** | obol-stack (mirror `CopySkills`) | **TODO — the only gap to inject-by-default** |
+| **obol embed + `CopyPlugins` seeder** | `obol-stack : feat/pay-mcp-embed-default` | **done · Go tests green** |
+| Image bump v2026.6.5→v2026.6.19 | folded into the same obol branch | committed |
 
-The hermes side is stock-image-ready. The one remaining piece is the obol-side
-`CopyPlugins` that seeds the plugin into the agent's PVC the way `CopySkills` seeds
-skills; after that, the existing `REMOTE_SIGNER_URL` env activates it on boot.
+Inject-by-default is now end-to-end: obol seeds the files **and** enables them in
+config; the agent's existing `REMOTE_SIGNER_URL` activates the plugin on boot.
+The remaining optional confirmation is a live spark1 master-agent redeploy with
+the rebuilt obol binary (the runtime settlement itself is already proven by the
+three on-chain smokes).
