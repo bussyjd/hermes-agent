@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import logging
 
-from plugins.pay_mcp import payment, rails, x402
+from . import payment, rails, x402
 
 logger = logging.getLogger(__name__)
 
@@ -51,7 +51,7 @@ def register(ctx) -> None:
         register_payment_recovery(payment.handle_payment, detector=x402.detect_challenge)
         wiring = "core-seam"
     except ImportError:
-        from plugins.pay_mcp import recovery
+        from . import recovery
         wiring = "self-wired" if recovery.install() else "INERT (self-wire failed)"
     unattended = (
         f"<= {payment._AUTO_MAX_ATOMIC} atomic/call, session <= "

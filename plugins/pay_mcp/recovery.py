@@ -21,7 +21,7 @@ import asyncio
 import json
 import logging
 
-from plugins.pay_mcp import payment, x402
+from . import payment, x402
 
 logger = logging.getLogger(__name__)
 

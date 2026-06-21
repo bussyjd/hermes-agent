@@ -12,8 +12,8 @@ import os
 import threading
 import uuid
 
-from plugins.pay_mcp import rails as rails_mod
-from plugins.pay_mcp import x402
+from . import rails as rails_mod
+from . import x402
 
 logger = logging.getLogger(__name__)
 

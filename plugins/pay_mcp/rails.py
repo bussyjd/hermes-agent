@@ -18,8 +18,8 @@ from typing import Optional
 
 import httpx
 
-from plugins.pay_mcp import x402
-from plugins.pay_mcp.x402 import Quote
+from . import x402
+from .x402 import Quote
 
 logger = logging.getLogger(__name__)
 
